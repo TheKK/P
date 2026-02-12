@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -79,96 +80,74 @@ public class PVerifierCodeGenerator : ICodeGenerator
             }
 
             job.Output.WriteInfo($"Proving: {cmd.Name}");
-            Dictionary<string, bool> checklist = _proofCommandToFiles[cmd].ToDictionary(x => x, x => false);
-            Dictionary<string, Process> tasks = [];
 
-            // prefill (check cache for everything, but only spin up `parallelism` number of runs 
-            foreach (var f in checklist)
-            {
-                using (var stream = File.OpenRead(Path.Join(job.OutputDirectory.FullName, f.Key)))
-                {
-                    var checksum = ComputeCheckSum(stream);
-                    var hit = qCollection.FindOne(x => x.Checksum == checksum);
+            Func<string, (HashSet<Invariant>, HashSet<Invariant>, List<string>, string, int, string)> getProofResult = proofCommand => {
+                using var stream = File.OpenRead(Path.Join(job.OutputDirectory.FullName, proofCommand));
+                var checksum = ComputeCheckSum(stream);
+                // Accessing qCollection is thread-safe.
+                var hit = qCollection.FindOne(x => x.Checksum == checksum);
+
+                var stdout = ((Func<string>)(() => {
                     if (hit != null)
                     {
-                        checklist[f.Key] = true;
-                        var currUndefs = Regex.Matches(hit.Reply, @"UNDEF -> (.*), line (\d+)");
-                        var currFails = Regex.Matches(hit.Reply, @"FAILED -> (.*), line (\d+)");
-                        var (invs, failed, msgs) =
-                            AggregateResults(job, f.Key, currUndefs.ToList(), currFails.ToList());
-                        succeededInv.UnionWith(invs);
-                        failedInv.UnionWith(failed);
-                        failMessages.UnionWith(msgs);
+                        return hit.Reply;
                     }
-                    else if (tasks.Count < parallelism)
+                    else
                     {
-                        var args = new[] { "-M", f.Key };
-                        tasks.Add(f.Key, Compiler.NonBlockingRun(job.OutputDirectory.FullName, "uclid", args));
-                    }
-                }
-            }
-
-            var numCompleted = checklist.Values.Sum(x => x ? 1 : 0);
-            Console.Write($"\r🔍 Checked {numCompleted}/{checklist.Count} goals...");
-
-            // fetch
-            while (checklist.ContainsValue(false))
-            {
-                Dictionary<string, Process> newTasks = [];
-                foreach (var r in tasks)
-                {
-                    if (!r.Value.HasExited || checklist[r.Key]) continue;
-                    // checklist is true if we've already done this
-                    checklist[r.Key] = true;
-
-                    var exitCode = Compiler.WaitForResult(r.Value, out var stdout, out var stderr);
-                    if (exitCode != 0)
-                    {
-                        throw new TranslationException($"Verifying generated UCLID5 code FAILED ({r.Key})!\n" +
-                                                       $"{stdout}\n" +
-                                                       $"{stderr}\n");
-                    }
-
-                    r.Value.Kill();
-
-                    var currUndefs = Regex.Matches(stdout, @"UNDEF -> (.*), line (\d+)");
-                    var currFails = Regex.Matches(stdout, @"FAILED -> (.*), line (\d+)");
-                    var (invs, failed, msgs) = AggregateResults(job, r.Key, currUndefs.ToList(), currFails.ToList());
-                    succeededInv.UnionWith(invs);
-                    failedInv.UnionWith(failed);
-                    failMessages.UnionWith(msgs);
-                    // cache the results only when no invariant times out
-                    if (currUndefs.Count == 0)
-                    {
-                        // add stdout to the database along with the corresponding checksum of the uclid query
-                        using var stream = File.OpenRead(Path.Join(job.OutputDirectory.FullName, r.Key));
-                        var newResult = new PVerifierCache
+                        var args = new[] { "-M", proofCommand };
+                        var proc = Compiler.NonBlockingRun(job.OutputDirectory.FullName, "uclid", args);
+                        var exitCode = Compiler.WaitForResult(proc, out var stdout, out var stderr);
+                        if (exitCode != 0)
                         {
-                            Reply = stdout,
-                            Checksum = ComputeCheckSum(stream)
-                        };
-                        qCollection.Insert(newResult);
+                            throw new TranslationException($"Verifying generated UCLID5 code FAILED ({proofCommand})!\n" +
+                                                           $"{stdout}\n" +
+                                                           $"{stderr}\n");
+                        }
+
+                        proc.Kill();
+
+                        return stdout;
                     }
+                }))();
 
-                    // find someone that hasn't run and isn't running and run it
-                    var newTask = checklist.FirstOrDefault(x =>
-                        x.Value == false && !tasks.ContainsKey(x.Key) && !newTasks.ContainsKey(x.Key)).Key;
-                    if (newTask == null) continue;
-                    var args = new[] { "-M", newTask };
-                    newTasks.Add(newTask, Compiler.NonBlockingRun(job.OutputDirectory.FullName, "uclid", args));
-                }
+                var currUndefs = Regex.Matches(stdout, @"UNDEF -> (.*), line (\d+)");
+                var currFails = Regex.Matches(stdout, @"FAILED -> (.*), line (\d+)");
+                var (invs, failed, msgs) = AggregateResults(job, proofCommand, currUndefs.ToList(), currFails.ToList());
+                return (invs, failed, msgs, proofCommand, currUndefs.Count, stdout);
+            };
 
-                if (newTasks.Count == 0)
+            var checklist = _proofCommandToFiles[cmd];
+
+            Console.Write($"\r🔍 Checked 0/{checklist.Count} goals...");
+
+            var query =
+                from proofCommand in Partitioner.Create(checklist).AsParallel()
+                    .WithDegreeOfParallelism(parallelism)
+                    .WithMergeOptions(ParallelMergeOptions.NotBuffered)
+                    .WithExecutionMode(ParallelExecutionMode.ForceParallelism)
+                select getProofResult(proofCommand);
+
+            int nthChecked = 1;
+            foreach (var (invs, failed, msgs, f, currUndefCount, stdout) in query) {
+                succeededInv.UnionWith(invs);
+                failedInv.UnionWith(failed);
+                failMessages.UnionWith(msgs);
+
+                // cache the results only when no invariant times out
+                if (currUndefCount == 0)
                 {
-                    Thread.Sleep(500);
-                }
-                else
-                {
-                    newTasks.ToList().ForEach(x => tasks.Add(x.Key, x.Value));
+                    // add stdout to the database along with the corresponding checksum of the uclid query
+                    using var stream = File.OpenRead(Path.Join(job.OutputDirectory.FullName, f));
+                    var newResult = new PVerifierCache
+                    {
+                        Reply = stdout,
+                        Checksum = ComputeCheckSum(stream)
+                    };
+                    qCollection.Insert(newResult);
                 }
 
-                numCompleted = checklist.Values.Sum(x => x ? 1 : 0);
-                Console.Write($"\r🔍 Checked {numCompleted}/{checklist.Count} goals...");
+                Console.Write($"\r🔍 Checked {nthChecked}/{checklist.Count} goals...");
+                nthChecked += 1;
             }
 
             Console.WriteLine();
